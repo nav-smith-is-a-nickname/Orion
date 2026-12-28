@@ -7,10 +7,13 @@ except:
     pass
 
 def chunk(file, out = None):
-    out = out if out is not None else f"{os.path.basename(file)}_shards"
+    out = out if out is not None else f"{file}_shards"
     with open(file, "rb") as f:
         i = 0
-        os.mkdir(out)
+        try:
+            os.mkdir(out)
+        except:
+            os.system(f"rm -rf {out} && mkdir {out}")
         while c := f.read(10_000_000):
             i += 1
             with open(out + "/" + str(i), "w+b") as g:
