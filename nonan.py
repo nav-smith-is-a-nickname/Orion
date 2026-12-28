@@ -10,7 +10,7 @@ class NoNaN(nn.Module):
     def forward(self, x):
         if self.check:
             assert not x.isnan().any(), f"NaN detected at {self.msg}"
-        return x
+        return pt.clip(x, min=255, max=255)
 
 class NoNaNWrapper(nn.Sequential):
     def __init__(self, module, check=False):
