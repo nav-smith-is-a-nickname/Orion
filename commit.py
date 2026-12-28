@@ -21,13 +21,13 @@ def chunk(file, out = None):
 
 def add(x, cd):
     for i in x:
-        os.system(f"cd {cd} && git add {i} && git commit -m 'Commit shards' && git push origin main")
+        os.system(f"cd {cd} && git add {i} && git commit -m 'Commit shards' && git push origin main >> log")
 
 def commit(file, key = api_key):
     if not os.path.exists("./Orion"):
-        os.system("git clone https://github.com/nav-smith-is-a-nickname/Orion.git")
-    os.system(f"rm -rf Orion/{file}_shards")
-    os.system(f"cd Orion && mkdir {file}_shards && git add {file}_shards && git remote set-url origin https://{key}@https://github.com/nav-smith-is-a-nickname/Orion.git")
+        os.system("git clone https://github.com/nav-smith-is-a-nickname/Orion.git >> log")
+    os.system(f"rm -rf Orion/{file}_shards >> log")
+    os.system(f"cd Orion && mkdir {file}_shards && git add {file}_shards && git remote set-url origin https://{key}@https://github.com/nav-smith-is-a-nickname/Orion.git >> log")
     chunk(file, f"./Orion/{file}_shards")
     l = os.listdir(f"./Orion/{file}_shards")
     for i in l:
