@@ -118,7 +118,9 @@ def _flat(x):
 
 class Mean(nn.Module):
     def forward(self, x):
-        return x.mean(dim = -2)
+        x = x.mean(dim = -2)
+        print(x)
+        return x
 
 class FinalLinear(nn.Linear):
     pass
