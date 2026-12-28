@@ -1,8 +1,11 @@
 import requests, os
 from google.colab import userdata
 
-api_key = userdata.get('GITHUB_TOKEN')
-
+try:
+    api_key = userdata.get('GITHUB_TOKEN')
+except:
+    pass
+    
 def chunk(file, out = None):
     out = out if out is not None else f"{os.path.basename(file)}_shards"
     with open(file, "rb") as f:
