@@ -119,7 +119,6 @@ def _flat(x):
 class Mean(nn.Module):
     def forward(self, x):
         x = x.mean(dim = -2)
-        print(x)
         return x
 
 class FinalLinear(nn.Linear):
@@ -142,6 +141,7 @@ class TextPredictorLLM(nn.Module):
                          *_flat([[TextPredictionLayer(d_model = dim, local_size = local_size, window_size = window_size, nhead = head_count, dim_feedforward = feedforward_dim, bias = True, num = i, device = device, dtype = dtype), NoNaN("TextPredictorLayer")] for i in range(layer_count)]),
                          FinalLinear(dim, token_count, device = device, dtype = dtype),
                          Mean(),
+                         NoNaN(),
                          nn.Softmax(dim = -1)
                          ])
         
