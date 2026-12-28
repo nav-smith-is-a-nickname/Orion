@@ -26,7 +26,8 @@ def add(x, cd):
 def commit(file, key = api_key):
     if not os.path.exists("./Orion"):
         os.system("git clone https://github.com/nav-smith-is-a-nickname/Orion.git")
-    os.system(f"cd Orion && git remote set-url origin https://{key}@https://github.com/nav-smith-is-a-nickname/Orion.git")
+    os.system(f"rm -rf Orion/{file}_shards")
+    os.system(f"cd Orion && mkdir {file}_shards && git add {file}_shards && git remote set-url origin https://{key}@https://github.com/nav-smith-is-a-nickname/Orion.git")
     chunk(file, f"./Orion/{file}_shards")
     l = os.listdir(f"./Orion/{file}_shards")
     for i in l:
