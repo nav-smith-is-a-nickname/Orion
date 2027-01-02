@@ -87,25 +87,113 @@ class ToWrap(nn.Module):
     def forward(self, *args, **kw):
         return self.m(*args, **kw).to(device=self.d, dtype = self.dt)
 
+class FiLM(nn.Module):
+    a: nn.Linear
+
+    def __init__(self, inputdim, device = pt.device("cpu"), dtype = pt.float32):
+        super().__init__()
+        self.a = nn.Linear(2 * inputdim, 2 * inputdim)
+        self.silu = nn.SiLU()
+
+    def forward(self, x, y):
+        a = pt.cat((x, y), dim = -1)
+        del y
+        a = self.silu(self.a(a))
+        a, b = pt.chunk(a, 2, dim = -1)
+        return (a * x) + b
+
 class Reduce(nn.Module):
     scales: nn.ModuleList
-    activation: nn.Module = nn.GELU("tanh")
     final: nn.Linear
 
-    def __init__(self, dim, outputdim, scalecount = 4, device = pt.device("cpu"), dtype = pt.bfloat16):
+    def __init__(self, dim, outputw, outputh, device = pt.device("cpu"), dtype = pt.bfloat16):
         kw = { "device": device, "dtype": dtype }
         super().__init__()
-        self.scales = nn.ModuleList([nn.ModuleList([nn.Linear(dim, dim, **kw), nn.Linear(dim, dim, **kw)]) for _ in range(scalecount)])
-        self.final = nn.Linear(dim * scalecount, outputdim, **kw)
+        self.outputw = outputw
+        self.outputh = outputh
+        self.scales = nn.ModuleList([nn.ModuleList([nn.Linear(dim, outputh, **kw), FiLM(outputh, **kw)]) for _ in range(outputw)])
 
-    def getscale(self, nn, nn2, x):
-        x = F.softmax(self.activation(nn(x)), dim = -2).mean(-1, keepdim = True) * nn2(x)
-        return x.sum(dim = -2, keepdim = True)
+    def normalize(self, x):
+        x = x / x.mean(-1).mean(-1)
+        return x
+
+    def forward(self, x):
+        y = i[0](x)
+        return pt.cat([i[1](pt.softmax(y, dim = -2), y).sum(-2, keepdim = True) for i in self.scales], dim = -2)
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim, device = pt.device("cpu"), dtype = pt.float32):
+        super().__init__()
+        k = { "device": device, "dtype": dtype }
+
+        self.w = nn.Linear(dim, dim, **k)
+        self.v = nn.Linear(dim, dim, **k)
+
+    def forward(self, x):
+        return F.silu(self.w(x)) * self.v(x)
+
+class Pass(nn.Module):
+    def forward(self, x):
+        return x
+
+class LatentReasoningPass(nn.Module):
+    w: int
+    h: int
+    reduce: Reduce
+    ffpasses: nn.ModuleList
+
+    def __init__(self, passes, dim, w, h, device = pt.device("cpu"), dtype = pt.float32):
+        super().__init__()
+        k = { "device": device, "dtype": dtype }
+        self.w = w
+        self.h = h
+        self.reduce = Reduce(dim, w, h, **k)
+        self.ffpasses = nn.ModuleList([
+                                nn.ModuleList([
+                                    nn.MultiheadAttention(h, 16, **k),
+                                    FiLM(h, **k),
+                                    nn.Sequential(
+                                        nn.Linear(h, 2 * h, **k), 
+                                        SwiGLU(2 * h, **k), 
+                                        nn.Linear(2 * h, h, **k), 
+                                        SwiGLU(h, **k)
+                                    ), 
+                                    nn.Sequential(
+                                        nn.Linear(w, 2 * w, **k), 
+                                        SwiGLU(2 * w, **k), 
+                                        nn.Linear(2 * w, w, **k), 
+                                        SwiGLU(w, **k)
+                                    ),
+                                    nn.ModuleList([
+                                        nn.Linear(h, dim, **k),
+                                        nn.Linear(dim, dim, **k)
+                                        FiLM(dim, **k)
+                                    ]) if (i % 4) == 0 else Pass()
+                                ]) for i in range(passes)])
+    
+    def runpass(self, x, module, y = None):
+        y = module[0](x, x, x)[0]
+        x = module[1](x, y)
+        del y
+        x = module[2](x).transpose(-2, -1)
+        x = module[3](x).transpose(-2, -1)
+        if not isinstance(module[4], Pass):
+            z = module[4][0](x)
+            a = module[4][1](y).mean(-2, keepdim = True)
+            b = [1] * a.ndim
+            b[-2] = list(z.shape)[-2]
+            x = module[4][2](z, a.repeat(b))
+            del z
+            del a
+        return x
     
     def forward(self, x):
-        y = pt.cat([self.getscale(i[0], i[1], x) for i in self.scales], dim = -1)
-        return self.final(y)
-
+        y = x
+        x = self.reduce(x)
+        for i in self.ffpasses:
+            x = runpass(x, i, y)
+        return x
+    
 def __flat(x):
     for i in x:
         if isinstance(i, list):
@@ -121,9 +209,6 @@ class Mean(nn.Module):
         x = x.mean(dim = -2)
         return x
 
-class FinalLinear(nn.Linear):
-    pass
-
 class TextPredictorLLM(nn.Module):
     def __init__(self, 
                        layer_count: int, 
@@ -133,16 +218,27 @@ class TextPredictorLLM(nn.Module):
                        head_count: int, 
                        local_size: int, 
                        window_size: int = 512, 
+                       w: int = 512,
+                       h: int = 256,
                        device: pt.device = pt.device("cpu"), 
                        dtype: pt.dtype = pt.bfloat16):
         super().__init__()
+        self.layer_count = layer_count
+        self.token_count = token_count
+        self.dim = dim
+        self.feedforward_dim = feedforward_dim
+        self.head_count = head_count
+        self.local_size = local_size
+        self.window_size = window_size
+        self.w = w
+        self.h = h
         self.l = nn.ModuleList([
                          _PossiblyUnsqueeze(),
-                         *_flat([[TextPredictionLayer(d_model = dim, local_size = local_size, window_size = window_size, nhead = head_count, dim_feedforward = feedforward_dim, bias = True, num = i, device = device, dtype = dtype), NoNaN("TextPredictorLayer")] for i in range(layer_count)]),
-                         FinalLinear(dim, token_count, device = device, dtype = dtype),
+                         *_flat([[TextPredictionLayer(d_model = dim, local_size = local_size, window_size = window_size, nhead = head_count, dim_feedforward = feedforward_dim, bias = True, num = i, device = device, dtype = dtype), NoNaN("TextPredictionLayer")] for i in range(8)]),
+                         LatentReasoningPass(layer_count - 8, dim, w, h, device = device, dtype = dtype),
+                         nn.Linear(h, token_count, device = device, dtype = dtype),
                          Mean(),
-                         NoNaN(""),
-                         nn.Softmax(dim = -1)
+                         Softmax(-1)
                          ])
         
         self.device = device
@@ -154,7 +250,7 @@ class TextPredictorLLM(nn.Module):
         for i in self.l:
             p_ = len(inspect.signature(i.forward).parameters) > 1
             if (prog is not None) and not p_:
-                prog(i)
+                prog(i.__class__.__name__)
                 x = i(x)
             elif p_:
                 x = i(x, prog)

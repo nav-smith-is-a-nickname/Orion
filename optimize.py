@@ -2,58 +2,201 @@ import torch as pt
 from model import TextPredictorLLM
 from transformers import GPT2LMHeadModel, GPT2Tokenizer
 import torch
-from tqdm import tqdm
-from itertools import batched
+import subprocess
+import os
+import dill
+import asyncio
+import threading
+# @article{dettmers2022optimizers,
+#   title={8-bit Optimizers via Block-wise Quantization},
+#   author={Dettmers, Tim and Lewis, Mike and Shleifer, Sam and Zettlemoyer, Luke},
+#   journal={9th International Conference on Learning Representations, ICLR},
+#   year={2022}
+# }
+from bitsandbytes.optim import AdamW8bit
 
 m = GPT2LMHeadModel.from_pretrained('openai-community/gpt2-xl').transformer.wte
 m.weight.requires_grad_(False)
 t = GPT2Tokenizer.from_pretrained('openai-community/gpt2-xl')
 print(t.encode("hello world <|start|><|endofsystemturn|><|endofuserturn|>"))
 
-def train_str(str: str, model: TextPredictorLLM, tokenizer, opt: pt.optim.Optimizer, embedding, pbar, step=None):
-    embedding.requires_grad_(False)
-    tokens = tokenizer.encode(str, return_tensors="pt").to(model.device)
-    model.train()
-    l = None
-    progbar = range(tokens.shape[-1])
-    loss = pt.tensor(0.0)
-    opt.zero_grad()
-    c = 0
-    for i in progbar:
-        if(i < 1):
-            continue
-        else:
-            inp = embedding(tokens[..., :i])
-            nextoken = tokens[..., i]
-            out = model(inp, lambda x: pbar.set_postfix_str(f"Token #: {i}, {(l.item() * len(tokens)) / c if l is not None else "unknown"}, {x.__class__.__name__}")).squeeze()
-            loss = (-pt.log(out[nextoken]))/(len(tokens) if (step is None) else step)
-            loss.backward()
-            assert not loss.isnan().any(), "NaN"
-            c += 1
-            if l is not None:
-                l = l + loss
-            else:
-                l = loss
-            yield (tokenizer.decode([out.argmax().item()]), i)
-    if step is None:
-        opt.step()
-        return
-    if step is True:
-        opt.step()
-
-def optimize(dataset: list[str], model: TextPredictorLLM | None = None, tokenizer=t, embedding: pt.nn.Embedding = m, every = None, device=pt.device("cuda"), dtype=pt.float16, save=None, lr=0.0003, step=None):
-    if model is None:
-        model = TextPredictorLLM(32, embedding.num_embeddings, embedding.embedding_dim, embedding.embedding_dim * 2, 320, 1600, 256, device=device, dtype=dtype)
-    optim = pt.optim.AdamW(model.parameters(), lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
-    model.train()
-    hvj = tqdm(dataset)
-    j = 0
-    for d in hvj:
-        pt.save(m.state_dict(), "model.pt" if save is None else save)
-        j += 1
-        for i in train_str(d, model, tokenizer, optim, embedding, hvj, step=step):
-            hvj.set_postfix_str(f"Token #: {i[1]}, : {i[0]}")
-            if (((j % 1000) > 998) or ((i[1] % 500) > 498)) and (save is not None):
-                pt.save(model.state_dict(), save)
-    return model
+class FullInference:
+    def __init__(self, model = None, wte = None, tokenizer = None, stepevery = 524288):
+        super().__init__()
+        if isinstance(model, str):
+            FullInference.load(model)
+        self.m = TextPredictorLLM(32, wte.num_embeddings if wte is not None else 50257, wte.embedding_dim if wte is not None else 1600, 2400, 320, 1600, 128, 512, 512, device = pt.device("cuda"), dtype = pt.bfloat16) if model is None else model
+        self.device = next(m.parameters()).device
+        self.dtype = next(m.parameters()).dtype
+        self.wte = m.to(device = self.device, dtype = self.dtype) if wte is None else wte
+        self.tokenizer = tokenizer if tokenizer is not None else t
+        self.i = 1
+        self.batches = 0
+        self.stepevery = stepevery
+        self.bgsave = False
+        self.bgsave_enabled = False
+        self.bgsave_path = ""
+        self.losses = []
+        self.configure_optimizers()
     
+    def tombed(self, x):
+        return self.wte(x.to(device = pt.device("cuda"), dtype = pt.bfloat16))
+    
+    def forward(self, x):
+        return self.m(self.tombed(x))
+
+    def loss(expect, out):
+        assert expect.dim() == out.dim()
+        if expect.dim() < 2:
+            return -pt.log(out[expect.item()])
+        else:
+            return -pt.log(out.gather(1, expect.long().unsqueeze(1))).mean()
+    
+    def logloss(self, x):
+        print(f"\rLoss: {x}                ", end = "")
+
+    def training_step(self, inp):
+        for idx in range(inp.shape[-1]):
+            if idx > 0:
+                try:
+                    thisinp = inp[..., :idx]
+                    expect = inp[..., idx]
+                    out = self.forward(thisinp)
+                    self.i += 1
+                    loss = self.loss(expect, out)
+                    self.losses.append(loss.item() if not bool(loss.dim() - 1) else loss.mean().item())
+                    loss = loss / self.stepevery
+                    self.logloss(sum(self.losses[-512:]) / min(512, len(self.losses)))
+                    loss.backward()
+                    if (self.i % self.stepevery) == 0:
+                        self.optim.step()
+                        self.optim.zero_grad()
+                    if self.bgsave:
+                        self.bgsave = False
+                        self.save(self.bgsave_path)
+                except IndexError:
+                    pass
+    
+    def train(self, inp):
+        inp = self.tokenizer.encode(inp, return_tensors = "pt").to(device = self.device)
+        idx = 0
+        while idx < len(inp):
+            if idx < self.batches:
+                idx += 1
+                continue
+            self.batches = idx
+    
+    def disable_bgsave(self):
+        self.bgsave_enabled = False
+    
+    async def bgsave_loop(self, period = 600):
+        self.bgsave_enabled = True
+        while self.bgsave_enabled:
+            await asyncio.sleep(period)
+            self.bgsave = True
+    
+    def bgsave_run(self, period = 600):
+        asyncio.run(self.bgsave_loop(period))
+    
+    def asyncsave(self, name = "model.zip", period = 600):
+        self.bgsave_path = name
+        threading.Thread(target = self.bgsave_run, args = (period, ), daemon = True).start()
+    
+    def save(self, filepath):
+        cwd = os.getcwd()
+        file = "model"
+        temp = subprocess.run(
+            ["mktemp", "-d"],
+            capture_output = True,
+            text = True,
+            check = True
+        ).stdout.strip()
+        os.chdir(temp)
+        os.mkdir(f"{temp}/{file}")
+        pt.save(self.m.state_dict(), f"{temp}/{file}/model")
+        dill.dump(self.wte, f"{temp}/{file}/wte")
+        with open(f"{temp}/{file}/shape", "xb") as f:
+            M = self.m
+            state = [M.layer_count, M.token_count, M.dim, M.feedforward_dim, M.head_count, M.local_size, M.window_size, M.w, M.h]
+            f.write(dill.dumps(state))
+        with open(f"{temp}/{file}/stepevery", "xb") as f:
+            f.write(dill.dumps(self.stepevery))
+        with open(f"{temp}/{file}/tokenizer", "xb") as f:
+            f.write(dill.dumps(self.tokenizer))
+        with open(f"{temp}/{file}/progress", "xb") as f:
+            f.write(dill.dumps([self.i, self.batches]))
+        try: subprocess.run(
+            ["zip", "-9", "-r", "-m", filepath if filepath.startswith("/") else os.path.join(cwd, filepath), f"{temp}/{file}"],
+            check = True
+        )
+        except Exception as e:
+            subprocess.run(
+                ["rm", "-rf", f"{temp}"],
+                check = True
+            )
+            raise e
+        else:
+            subprocess(
+                ["rm", "-rf", f"{temp}"],
+                check = True
+            )
+        finally:
+            os.chdir(cwd)
+
+    @staticmethod
+    def attempt_load(filepath, device, dtype, *failargs, **failkw):
+        if os.path.isfile(filepath):
+            return FullInference.load(filepath, device, dtype)
+        return FullInference(*failargs, **failkw)
+
+    @staticmethod
+    def load(filepath, device, dtype):
+        name = "model"
+        cwd = os.getcwd()
+        temp = subprocess.run(
+            ["mktemp", "-d"],
+            capture_output = True,
+            text = True,
+            check = True
+        ).stdout.strip()
+        try:
+            os.chdir(temp)
+            subprocess.run(
+                ["cp", filepath if filepath.startswith("/") else os.path.join(cwd, filepath), f"{temp}/m.zip"],
+                check = True
+            )
+            subprocess.run(
+                ["unzip", f"{temp}/m.zip"],
+                check = True
+            )
+            with open(f"{temp}/{name}/shape", "rb") as f:
+                shape = dill.load(f)
+            model = TextPredictorLLM(*shape, device = device, dtype = dtype)
+            model.load_state_dict(pt.load(f"{temp}/{name}/model", weights_only = True))
+            with open(f"{temp}/{name}/wte", "rb") as f:
+                wte = dill.load(f)
+            with open(f"{temp}/{name}/tokenizer", "rb") as f:
+                tokenizer = dill.load(f)
+            with open(f"{temp}/{name}/stepevery", "rb") as f:
+                stepevery = dill.load(f)
+            with open(f"{temp}/{name}/progress", "rb") as f:
+                i, batches = dill.load(f)
+            ret = FullInference(model, wte, tokenizer, stepevery)
+            ret.i = i
+            ret.batches = batches
+            subprocess.run(
+                ["rm", "-rf", f"{temp}/"],
+                check = True
+            )
+            os.chdir(cwd)
+            return ret
+        except Exception as e:
+            subprocess.run(
+                ["rm", "-rf", f"{temp}/"],
+                check = True
+            )
+            os.chdir(cwd)
+            raise e
+
+    def configure_optimizers(self):
+        self.optim = AdamW8bit(self.m.parameters(), lr=2e-5, betas=(0.9, 0.95), weight_decay=0.1)
