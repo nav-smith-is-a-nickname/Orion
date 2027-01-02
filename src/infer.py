@@ -7,6 +7,7 @@ import os
 import dill
 import asyncio
 import threading
+import matplotlib.pyplot as graph
 # @article{dettmers2022optimizers,
 #   title={8-bit Optimizers via Block-wise Quantization},
 #   author={Dettmers, Tim and Lewis, Mike and Shleifer, Sam and Zettlemoyer, Luke},
@@ -20,27 +21,78 @@ m.weight.requires_grad_(False)
 t = GPT2Tokenizer.from_pretrained('openai-community/gpt2-xl')
 print(t.encode("hello world <|start|><|endofsystemturn|><|endofuserturn|>"))
 
-class FullInference:
+class InferenceDaemon:
     def __init__(self, model = None, wte = None, tokenizer = None, stepevery = 524288):
         super().__init__()
         if isinstance(model, str):
-            FullInference.load(model)
-        self.m = TextPredictorLLM(32, wte.num_embeddings if wte is not None else 50257, wte.embedding_dim if wte is not None else 1600, 2400, 320, 1600, 128, 512, 512, device = pt.device("cuda"), dtype = pt.bfloat16) if model is None else model
-        self.device = next(m.parameters()).device
-        self.dtype = next(m.parameters()).dtype
-        self.wte = m.to(device = self.device, dtype = self.dtype) if wte is None else wte
-        self.tokenizer = tokenizer if tokenizer is not None else t
-        self.i = 1
-        self.batches = 0
-        self.stepevery = stepevery
-        self.bgsave = False
-        self.bgsave_enabled = False
-        self.bgsave_path = ""
-        self.losses = []
-        self.configure_optimizers()
+            obj_ = InferenceDaemon.load(model)
+            self.m = obj_.m
+            self.device = obj_.device
+            self.dtype = obj_.dtype
+            self.wte = obj_.wte
+            self.tokenizer = obj_.tokenizer
+            self.i = obj_.i
+            self.batches = obj_.batches
+            self.stepevery = obj_.stepevery
+            self.bgsave = obj_.bgsave
+            self.bgsave_enabled = obj_.bgsave_enabled
+            self.bgsave_path = obj_.bgsave_path
+            self.losses = obj_.losses
+            self.time = obj_.time
+            self.plot = obj_.plot
+            self.fig = obj_.fig
+            self.ax = obj_.ax
+            self.optim = obj_.optim
+            del obj_
+        else:
+            self.m = TextPredictorLLM(32, wte.num_embeddings if wte is not None else 50257, wte.embedding_dim if wte is not None else 1600, 2400, 320, 1600, 128, 512, 512, device = pt.device("cuda"), dtype = pt.bfloat16) if model is None else model
+            self.device = next(m.parameters()).device
+            self.dtype = next(m.parameters()).dtype
+            self.wte = m.to(device = self.device, dtype = self.dtype) if wte is None else wte
+            self.tokenizer = tokenizer if tokenizer is not None else t
+            self.i = 1
+            self.batches = 0
+            self.stepevery = stepevery
+            self.bgsave = False
+            self.bgsave_enabled = False
+            self.bgsave_path = ""
+            self.losses = []
+            self.time = []
+            self.plot = None
+            self.fig = None
+            self.ax = None
+            self.optim = None
+            self.configure_optimizers()
+
+    def get_ipython_display(self):
+        from IPython.display import display, clear_output
+        def _display_(x):
+            display(x)
+            clear_output(wait = True)
+        return _display_
+
+    def enable_plot(self, display = None):
+        graph.ion()
+        self.fig, self.ax = graph.subplots()
+        self.plot, = graph.plot(self.time, self.losses)
+        self.display = display
+    
+    def plot_loop(self):
+        if self.plot is not None:
+            self.plot.set_data(self.time, self.losses)
+            self.ax.relim()
+            self.ax.autoscale_view()
+            self.fig.canvas.draw()
+            self.fig.flush_events()
+            self.display.display(self.fig)
+    
+    def close_plot(self):
+        if self.fig is not None:
+            graph.close(self.fig)
     
     def tombed(self, x):
-        return self.wte(x.to(device = pt.device("cuda"), dtype = pt.bfloat16))
+        param = next(self.model.parameters())
+        return self.wte(x.to(device = param.device, dtype = param.dtype))
     
     def forward(self, x):
         return self.m(self.tombed(x))
@@ -65,6 +117,7 @@ class FullInference:
                     self.i += 1
                     loss = self.loss(expect, out)
                     self.losses.append(loss.item() if not bool(loss.dim() - 1) else loss.mean().item())
+                    self.time.append(i)
                     loss = loss / self.stepevery
                     self.logloss(sum(self.losses[-512:]) / min(512, len(self.losses)))
                     loss.backward()
@@ -146,8 +199,8 @@ class FullInference:
     @staticmethod
     def attempt_load(filepath, device, dtype, *failargs, **failkw):
         if os.path.isfile(filepath):
-            return FullInference.load(filepath, device, dtype)
-        return FullInference(*failargs, **failkw)
+            return InferenceDaemon.load(filepath, device, dtype)
+        return InferenceDaemon(*failargs, **failkw)
 
     @staticmethod
     def load(filepath, device, dtype):
@@ -181,7 +234,7 @@ class FullInference:
                 stepevery = dill.load(f)
             with open(f"{temp}/{name}/progress", "rb") as f:
                 i, batches = dill.load(f)
-            ret = FullInference(model, wte, tokenizer, stepevery)
+            ret = InferenceDaemon(model, wte, tokenizer, stepevery)
             ret.i = i
             ret.batches = batches
             subprocess.run(
@@ -200,3 +253,7 @@ class FullInference:
 
     def configure_optimizers(self):
         self.optim = AdamW8bit(self.m.parameters(), lr=2e-5, betas=(0.9, 0.95), weight_decay=0.1)
+    
+    def serve(self):
+        # Maybe one day
+        ...
